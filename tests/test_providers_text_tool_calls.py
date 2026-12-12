@@ -217,6 +217,18 @@ def test_a_call_before_a_fenced_orphan_closing_think_is_recovered():
     assert recovered.content == example.strip()
 
 
+def test_a_fence_marker_after_a_thought_on_the_same_line_is_not_an_opener():
+    """A spoken run cut out of a thought does not begin a source line, so its
+    first marker cannot open a fence and hide the call that follows."""
+    reply = f"<think>reason</think>```\n{_BLOCK}\n"
+
+    recovered = recover_text_tool_calls(_reply(reply), _OFFERED)
+
+    assert recovered is not None
+    assert [c.name for c in recovered.tool_calls] == ["web_search"]
+    assert recovered.content == "<think>reason</think>```"
+
+
 def test_a_think_block_behind_a_line_that_dropped_its_prefix_is_not_a_call():
     """The fence scanners must agree where a prefixed fence loses a content line.
 
@@ -280,6 +292,20 @@ def test_a_fence_closes_only_on_the_character_it_opened_with():
     assert recover_text_tool_calls(_reply(mixed), _OFFERED) is None
 
     recovered = recover_text_tool_calls(_reply(f"~~~\n{_BLOCK}\n~~~\n\n{_BLOCK}"), _OFFERED)
+    assert recovered is not None
+    assert [c.name for c in recovered.tool_calls] == ["web_search"]
+
+
+def test_a_tilde_fence_in_thinking_is_not_closed_by_a_backtick_line():
+    """The thought scan closes a fence only on its own character, so the literal
+    think tag stays inside the fence and the call after it is recovered."""
+    from raven.providers.text_tool_calls import _thinking_spans
+
+    reply = f"~~~\n```\n<think>example</think>\n~~~\n{_BLOCK}"
+
+    assert _thinking_spans(reply) == []
+
+    recovered = recover_text_tool_calls(_reply(reply), _OFFERED)
     assert recovered is not None
     assert [c.name for c in recovered.tool_calls] == ["web_search"]
 
@@ -513,6 +539,38 @@ def test_malformed_quoted_fence_content_still_closes_at_prefixed_fence():
     recovered = recover_text_tool_calls(_reply(example + _BLOCK), _OFFERED)
     assert recovered is not None
     assert [call.name for call in recovered.tool_calls] == ["web_search"]
+    assert recovered.content == example.strip()
+
+
+def test_a_compact_quote_closer_keeps_a_malformed_fence_example_literal():
+    """A closer that omits the optional space after '>' still closes the fence,
+    so the example after a prefix-less line stays text."""
+    from raven.providers.text_tool_calls import _fenced_spans
+
+    example = f"> ```xml\nno-prefix line\n{_BLOCK}\n>```\n"
+
+    assert _fenced_spans(example) == [(0, len(example))]
+    assert recover_text_tool_calls(_reply(example), _OFFERED) is None
+
+    recovered = recover_text_tool_calls(_reply(example + _BLOCK), _OFFERED)
+    assert recovered is not None
+    assert [c.name for c in recovered.tool_calls] == ["web_search"]
+    assert recovered.content == example.strip()
+
+
+def test_a_list_continuation_closer_keeps_a_malformed_fence_example_literal():
+    """A closer indented to the list item's content column, without repeating
+    the marker, still closes the fence after a prefix-less line."""
+    from raven.providers.text_tool_calls import _fenced_spans
+
+    example = f"- ```xml\nno-prefix line\n{_BLOCK}\n  ```\n"
+
+    assert _fenced_spans(example) == [(0, len(example))]
+    assert recover_text_tool_calls(_reply(example), _OFFERED) is None
+
+    recovered = recover_text_tool_calls(_reply(example + _BLOCK), _OFFERED)
+    assert recovered is not None
+    assert [c.name for c in recovered.tool_calls] == ["web_search"]
     assert recovered.content == example.strip()
 
 
@@ -800,6 +858,32 @@ def test_an_unprefixed_blank_line_ends_a_prefixed_fence():
 
     text = "> ```xml\n> example\n\n> " + _BLOCK + "\n> ```\nafter\n"
     assert spans(text)[0] == (0, len("> ```xml\n> example\n"))
+
+    recovered = recover_text_tool_calls(_reply(text), _OFFERED)
+    assert recovered is not None
+    assert [c.name for c in recovered.tool_calls] == ["web_search"]
+
+
+def test_a_blank_line_inside_a_list_fence_does_not_end_it():
+    """A list item continues over a blank line while the next content line is
+    still indented into it, so the example after the blank stays literal."""
+    from raven.providers.text_tool_calls import _fenced_spans as spans
+
+    example = "- ```xml\n  first\n\n  " + _BLOCK.replace("\n", "\n  ") + "\n  ```\n"
+    assert spans(example) == [(0, len(example))]
+    assert recover_text_tool_calls(_reply(example), _OFFERED) is None
+
+    recovered = recover_text_tool_calls(_reply(example + _BLOCK), _OFFERED)
+    assert recovered is not None
+    assert [c.name for c in recovered.tool_calls] == ["web_search"]
+    assert recovered.content == example.strip()
+
+
+def test_a_sibling_item_after_a_blank_line_ends_a_list_fence():
+    from raven.providers.text_tool_calls import _fenced_spans as spans
+
+    text = "- ```xml\n  example\n\n- next item\n" + _BLOCK + "\n"
+    assert spans(text) == [(0, len("- ```xml\n  example\n"))]
 
     recovered = recover_text_tool_calls(_reply(text), _OFFERED)
     assert recovered is not None

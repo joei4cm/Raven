@@ -300,7 +300,7 @@ def _fenced_spans(text: str) -> list[tuple[int, int]]:
         start, fence_len, fence_char, prefix = opened
         line_stack = _parse_container_markers(line)
         if prefix and (
-            (line.strip() == "" and not line.startswith(prefix))
+            (line.strip() == "" and _blank_ends_container(lines, index, prefix))
             or (
                 not _line_has_quote_prefix(line, prefix) and 0 < len(line_stack) < len(_parse_container_markers(prefix))
             )
@@ -373,6 +373,45 @@ def _may_close(line: str) -> bool:
     return length >= 3
 
 
+def _prefix_can_continue(own: str, prefix: str) -> bool:
+    """Whether a line with container prefix *own* may continue *prefix*.
+
+    The literal text is not authoritative: a quote marker's 0-3 space indent
+    and its optional trailing space may vary, and a line that continues by
+    indentation has no fence-opening prefix of its own. This rejects only the
+    clearly different shapes; the caller still runs the full prefix check.
+    """
+    if not own or own.startswith(prefix):
+        return True
+    return own.strip(" \t") == prefix.strip(" \t")
+
+
+def _blank_ends_container(lines: list[str], index: int, prefix: str) -> bool:
+    """Whether the unprefixed blank line at *index* ends the container *prefix*.
+
+    A blockquote ends at a blank line. A list item continues over one while the
+    next non-blank line still belongs to the item; a sibling item (a list
+    marker at or before the item's content column) or a dedent ends it.
+    """
+    markers = _parse_container_markers(prefix)
+    if any(kind in ("quote", "qindent", "indent") for kind, _ in markers):
+        return True
+    for next_index in range(index + 1, len(lines)):
+        if lines[next_index].strip():
+            break
+    else:
+        return False
+    next_line = lines[next_index]
+    if not _line_has_quote_prefix(next_line, prefix):
+        return True
+    list_marker = _LIST_MARKER_RE.match(next_line)
+    if list_marker is not None:
+        indent = len(next_line) - len(next_line.lstrip(" "))
+        if indent < sum(len(marker) for _, marker in markers):
+            return True
+    return False
+
+
 def _has_matching_closer(
     lines: list[str],
     start: int,
@@ -389,7 +428,8 @@ def _has_matching_closer(
 
     For container-prefixed fences this tolerates malformed content lines that
     dropped the prefix, but only when a later line still closes the fence in
-    the same container. An unprefixed blank line ends the container.
+    the same container. A blank line ends a blockquote; inside a list item it
+    only ends when the next non-blank line leaves the item.
 
     *memo* records where a failed scan stopped so a later opener of the same
     fence shape does not rescan the covered stretch again. *own_prefixes*
@@ -430,9 +470,9 @@ def _has_matching_closer(
     while i < len(lines):
         line = lines[i]
         if prefix and line.strip() == "":
-            # An unprefixed blank line ends the container; a prefixed one only
-            # continues it, and no blank line is ever a closer.
-            if not _line_has_quote_prefix(line, prefix):
+            # A blank line is never a closer; it only ends the container when
+            # the next non-blank line leaves it.
+            if _blank_ends_container(lines, i, prefix):
                 stop = i
                 break
             i = advance(i)
@@ -455,7 +495,7 @@ def _has_matching_closer(
                 continue
         if prefix and own_prefixes is not None and own_prefixes[i] is None:
             own_prefixes[i] = _quote_prefix(line)
-        if prefix and own_prefixes is not None and not own_prefixes[i].startswith(prefix):
+        if prefix and own_prefixes is not None and not _prefix_can_continue(own_prefixes[i], prefix):
             i = advance(i)
             continue
         if prefix and not _line_has_quote_prefix(line, prefix):

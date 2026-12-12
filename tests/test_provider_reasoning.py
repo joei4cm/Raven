@@ -460,6 +460,23 @@ def test_list_item_fenced_think_tags_are_ignored_by_split_and_blocks():
     assert has_open is False
 
 
+def test_a_compact_quote_closer_keeps_a_malformed_fence_literal_for_reasoning():
+    from raven.providers.reasoning import _fenced_spans
+
+    text = "> ```xml\nno-prefix line\n</think>\n>```\nAnswer follows"
+    assert _fenced_spans(text) == [(0, len("> ```xml\nno-prefix line\n</think>\n>```\n"))]
+    assert split_orphan_think(text) == (None, text)
+    assert think_blocks(text) == ([], False)
+
+
+def test_a_blank_line_inside_a_list_fence_keeps_literal_think_tags():
+    from raven.providers.reasoning import _fenced_spans
+
+    text = "- ```xml\n  first\n\n  </think>\n  ```\nAnswer follows"
+    assert _fenced_spans(text) == [(0, len("- ```xml\n  first\n\n  </think>\n  ```\n"))]
+    assert split_orphan_think(text) == (None, text)
+
+
 def test_reasoning_quote_prefix_helpers_cover_prefixed_fences():
     from raven.providers.reasoning import (
         _fence_marker,

@@ -29,10 +29,11 @@ the model's thinking - a paired ``<think>`` block, a think the reply never close
 text before an orphan closing tag - since a thought can name the form without making a
 call, and the thinking is left in the reply for the loop's own strip. A fenced code
 block is an example of the form rather than the form itself, so a block inside one is
-read as words. Indented code is outside this model: without a fence marker,
-indentation does not make an example literal, and a tab-indented marker is not read
-as a fence at all. The indent rule is container-relative only: at top level a marker
-indented four spaces is still a fence and can close one, and a container's
+read as words; a fence marker must begin a source line, so cutting the text around a
+thought does not let a marker mid-line open one. Indented code is outside this model:
+without a fence marker, indentation does not make an example literal, and a tab-indented
+marker is not read as a fence at all. The indent rule is container-relative only: at top
+level a marker indented four spaces is still a fence and can close one, and a container's
 continuation is matched by width in spaces -- tabs are never expanded to columns. A
 fence and a think block each make their contents literal, so a tag of
 the other kind inside one does not move the boundary. The server name is dropped: this
@@ -404,6 +405,45 @@ def _may_close(line: str) -> bool:
     return length >= 3
 
 
+def _prefix_can_continue(own: str, prefix: str) -> bool:
+    """Whether a line with container prefix *own* may continue *prefix*.
+
+    The literal text is not authoritative: a quote marker's 0-3 space indent
+    and its optional trailing space may vary, and a line that continues by
+    indentation has no fence-opening prefix of its own. This rejects only the
+    clearly different shapes; the caller still runs the full prefix check.
+    """
+    if not own or own.startswith(prefix):
+        return True
+    return own.strip(" \t") == prefix.strip(" \t")
+
+
+def _blank_ends_container(lines: list[str], index: int, prefix: str) -> bool:
+    """Whether the unprefixed blank line at *index* ends the container *prefix*.
+
+    A blockquote ends at a blank line. A list item continues over one while the
+    next non-blank line still belongs to the item; a sibling item (a list
+    marker at or before the item's content column) or a dedent ends it.
+    """
+    markers = _parse_container_markers(prefix)
+    if any(kind in ("quote", "qindent", "indent") for kind, _ in markers):
+        return True
+    for next_index in range(index + 1, len(lines)):
+        if lines[next_index].strip():
+            break
+    else:
+        return False
+    next_line = lines[next_index]
+    if not _line_has_quote_prefix(next_line, prefix):
+        return True
+    list_marker = _LIST_MARKER_RE.match(next_line)
+    if list_marker is not None:
+        indent = len(next_line) - len(next_line.lstrip(" "))
+        if indent < sum(len(marker) for _, marker in markers):
+            return True
+    return False
+
+
 def _has_matching_closer(
     lines: list[str],
     start: int,
@@ -420,7 +460,8 @@ def _has_matching_closer(
 
     For container-prefixed fences this tolerates malformed content lines that
     dropped the prefix, but only when a later line still closes the fence in
-    the same container. An unprefixed blank line ends the container.
+    the same container. A blank line ends a blockquote; inside a list item it
+    only ends when the next non-blank line leaves the item.
 
     *memo* records where a failed scan stopped so a later opener of the same
     fence shape does not rescan the covered stretch again. *own_prefixes*
@@ -461,9 +502,9 @@ def _has_matching_closer(
     while i < len(lines):
         line = lines[i]
         if prefix and line.strip() == "":
-            # An unprefixed blank line ends the container; a prefixed one only
-            # continues it, and no blank line is ever a closer.
-            if not _line_has_quote_prefix(line, prefix):
+            # A blank line is never a closer; it only ends the container when
+            # the next non-blank line leaves it.
+            if _blank_ends_container(lines, i, prefix):
                 stop = i
                 break
             i = advance(i)
@@ -486,7 +527,7 @@ def _has_matching_closer(
                 continue
         if prefix and own_prefixes is not None and own_prefixes[i] is None:
             own_prefixes[i] = _quote_prefix(line)
-        if prefix and own_prefixes is not None and not own_prefixes[i].startswith(prefix):
+        if prefix and own_prefixes is not None and not _prefix_can_continue(own_prefixes[i], prefix):
             i = advance(i)
             continue
         if prefix and not _line_has_quote_prefix(line, prefix):
@@ -512,13 +553,15 @@ def _has_matching_closer(
     return result
 
 
-def _fenced_spans(text: str) -> list[tuple[int, int]]:
+def _fenced_spans(text: str, *, first_line_is_line_start: bool = True) -> list[tuple[int, int]]:
     """The spans of *text* a fenced code block covers.
 
     A fence opens at the start of a line with a backtick or tilde run and closes
     at a matching line. When the fence lives inside a Markdown container, its
     prefix is tracked so a line that leaves the container closes the fence
-    instead of letting it swallow the text that follows the container.
+    instead of letting it swallow the text that follows the container. A text
+    that begins in the middle of a source line cannot open a fence on its first
+    line, because a fence marker must begin a line.
     """
     spans: list[tuple[int, int]] = []
     opened: tuple[int, int, str, str] | None = None
@@ -534,6 +577,8 @@ def _fenced_spans(text: str) -> list[tuple[int, int]]:
         if opened is None:
             prefix = _quote_prefix(line)
             mark = _fence_marker(line, quote_prefix=prefix)
+            if index == 0 and not first_line_is_line_start:
+                mark = None
             if mark is not None:
                 marker, _, info = mark
                 if not (marker[0] == "`" and "`" in info):
@@ -545,7 +590,7 @@ def _fenced_spans(text: str) -> list[tuple[int, int]]:
         start, fence_len, fence_char, prefix = opened
         line_stack = _parse_container_markers(line)
         if prefix and (
-            (line.strip() == "" and not line.startswith(prefix))
+            (line.strip() == "" and _blank_ends_container(lines, index, prefix))
             or (
                 not _line_has_quote_prefix(line, prefix) and 0 < len(line_stack) < len(_parse_container_markers(prefix))
             )
@@ -615,9 +660,9 @@ def _span_containing(spans: list[tuple[int, int]], position: int) -> tuple[int, 
     return None
 
 
-def _unfenced_ranges(text: str) -> list[tuple[int, int]]:
+def _unfenced_ranges(text: str, *, first_line_is_line_start: bool = True) -> list[tuple[int, int]]:
     """The ranges of *text* that no fenced code block covers."""
-    fenced = _fenced_spans(text)
+    fenced = _fenced_spans(text, first_line_is_line_start=first_line_is_line_start)
     ranges: list[tuple[int, int]] = []
     at = 0
     for start, end in fenced:
@@ -629,14 +674,14 @@ def _unfenced_ranges(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
-def _blocks_outside_fences(text: str) -> list[re.Match[str]]:
+def _blocks_outside_fences(text: str, *, first_line_is_line_start: bool = True) -> list[re.Match[str]]:
     """The call blocks in *text* that no fenced code block covers.
 
     Matches are bounded to the unfenced range where they begin so an
     unterminated block cannot consume a later fenced example.
     """
     blocks: list[re.Match[str]] = []
-    for start, end in _unfenced_ranges(text):
+    for start, end in _unfenced_ranges(text, first_line_is_line_start=first_line_is_line_start):
         at = start
         while at < end:
             hit = next(_BLOCK_RE.finditer(text, at, end), None)
@@ -690,7 +735,7 @@ def _thinking_spans(content: str) -> list[tuple[int, int]]:
             fence_len = opened[3]
             line_stack = _parse_container_markers(line)
             if prefix and (
-                (line.strip() == "" and not line.startswith(prefix))
+                (line.strip() == "" and _blank_ends_container(lines, index, prefix))
                 or (
                     not _line_has_quote_prefix(line, prefix)
                     and 0 < len(line_stack) < len(_parse_container_markers(prefix))
@@ -800,22 +845,26 @@ def _thinking_spans(content: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _spoken(content: str) -> list[tuple[bool, str]]:
-    """``content`` in order as (spoken, text) runs: thinking is the runs that are not spoken."""
-    runs: list[tuple[bool, str]] = []
+def _spoken(content: str) -> list[tuple[bool, str, bool]]:
+    """``content`` in order as (spoken, text, starts_a_line) runs.
+
+    Thinking is the runs that are not spoken. A spoken run is cut at a think tag,
+    which may sit mid-line, so the run carries whether it begins a source line.
+    """
+    runs: list[tuple[bool, str, bool]] = []
     at = 0
     for start, end in _thinking_spans(content):
-        runs += [(True, content[at:start]), (False, content[start:end])]
+        runs += [(True, content[at:start], at == 0 or content[at - 1] == "\n"), (False, content[start:end], False)]
         at = end
-    runs.append((True, content[at:]))
+    runs.append((True, content[at:], at == 0 or content[at - 1] == "\n"))
     return runs
 
 
-def _strip_wrappers_outside_fences(text: str) -> str:
+def _strip_wrappers_outside_fences(text: str, *, first_line_is_line_start: bool = True) -> str:
     """Remove toolbox wrappers from *text*, leaving fenced examples byte-for-byte intact."""
     pieces: list[str] = []
     at = 0
-    for start, end in _fenced_spans(text):
+    for start, end in _fenced_spans(text, first_line_is_line_start=first_line_is_line_start):
         pieces.append(_WRAPPER_RE.sub("", text[at:start]))
         pieces.append(text[start:end])
         at = end
@@ -841,11 +890,11 @@ def recover_text_tool_calls(response: LLMResponse, tools: Iterable[dict[str, Any
     runs = _spoken(content)
     calls: list[ToolCallRequest] = []
     kept: list[str] = []
-    for spoken, text in runs:
+    for spoken, text, line_start in runs:
         if not spoken:
             kept.append(text)
             continue
-        blocks = _blocks_outside_fences(text)
+        blocks = _blocks_outside_fences(text, first_line_is_line_start=line_start)
         for hit in blocks:
             terminated = bool(hit.group("end")) or text[hit.end() :].startswith(("</toolbox>", "<use_mcp_tool>"))
             call = _call(hit.group("body"), offered, terminated=terminated)
@@ -856,7 +905,8 @@ def recover_text_tool_calls(response: LLMResponse, tools: Iterable[dict[str, Any
     if not calls:
         return None
     rest = "".join(
-        _strip_wrappers_outside_fences(piece) if spoken else piece for (spoken, _), piece in zip(runs, kept)
+        _strip_wrappers_outside_fences(piece, first_line_is_line_start=line_start) if spoken else piece
+        for (spoken, _, line_start), piece in zip(runs, kept)
     ).strip()
     return replace(response, content=rest or None, tool_calls=calls, finish_reason="tool_calls")
 
